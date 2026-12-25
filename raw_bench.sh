@@ -46,7 +46,7 @@ $MULTI_TASK lm_eval \
 	--model hf \
 	--model_args pretrained=$ACTIVE,dtype=float16$PARALLEL \
 	--tasks afrobench_lite \
-	--batch_size 4 \
+	--batch_size 1 \
 	--gen_kwargs do_sample=False \
 	--use_cache results/cache/$(basename $ACTIVE) \
 	$LIMIT --output_path $OUT
