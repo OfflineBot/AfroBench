@@ -11,3 +11,5 @@ results/**/samples_*.jsonl
 
 out_sft_*/
 merged_sft_*/
+
+sft_models/

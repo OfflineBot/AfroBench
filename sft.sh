@@ -1,0 +1,61 @@
+#!/bin/bash
+# SFT for topic (sib) + intent (injongointent)
+#
+#   ./sft.sh <model> <dry|smoke|full> [extra train_sft.py args]
+#
+#   model: 0.8B | 0.8B_plain | 4B | 4B_plain | 9B | 9B_plain   (same names as raw_bench.sh)
+#
+#   dry    -> build the data and print examples only, no training
+#   smoke  -> quick test (few docs, 10 steps) into sft_models/smoke_test (always from the base model)
+#   full   -> real training into sft_models/<model name>_sft
+#             if that folder already exists, training CONTINUES from it (next round).
+#             The previous round is kept as <folder>.prev
+#             To start over: delete the folder (rm -rf sft_models/<name>_sft)
+#
+# Examples:
+#   ./sft.sh 0.8B_plain full                 -> sft_models/Qwen3.5-0.8B_sft
+#   ./sft.sh 0.8B full --epochs 1 --lr 5e-6  -> sft_models/AfriqueQwen3.5-0.8B-50Langs_sft
+#   ./raw_bench.sh 0.8B_plain_sft raw        -> evaluate it
+
+cd "$(dirname "$0")"
+source models.sh
+source .venv/bin/activate
+
+usage() { echo "usage: $0 <$MODEL_NAMES> <dry|smoke|full> [extra train_sft.py args]"; exit 1; }
+
+BASE_ID=$(model_id "$1") || usage
+MODE="$2"
+shift 2 || usage
+
+case "$MODE" in
+	dry)
+		START="$BASE_ID"; OUT="sft_models/dry_run"; EXTRA="--dry_run" ;;
+	smoke)
+		START="$BASE_ID"; OUT="sft_models/smoke_test"; EXTRA="--limit 20 --max_steps 10"
+		rm -rf "$OUT" "$OUT.prev" ;;
+	full)
+		OUT=$(sft_dir "$1")
+		if [ -d "$OUT" ]; then
+			START="$OUT"; echo ">> $OUT exists -> continuing training (next round)"
+		else
+			START="$BASE_ID"; echo ">> new training from $BASE_ID -> $OUT"
+		fi
+		EXTRA="" ;;
+	*) usage ;;
+esac
+
+mkdir -p sft_models
+python train_sft.py --model "$START" --out "$OUT" $EXTRA "$@"
+RC=$?
+
+# raw_bench caches results per model folder name -> after training the old cache would be wrong
+rm -rf "results/cache/$(basename "$OUT")"
+
+if [ "$MODE" != "dry" ]; then
+	if [ $RC -eq 0 ]; then STATUS="SFT done: $OUT"; else STATUS="SFT failed: $OUT"; fi
+	curl -sG "https://offlinebot.app/api/notify-me" \
+		--data-urlencode "user=offlinebot" \
+		--data-urlencode "title=Bizon-Server" \
+		--data-urlencode "message=$STATUS"
+fi
+exit $RC

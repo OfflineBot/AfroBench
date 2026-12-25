@@ -5,15 +5,24 @@
 ## 4B: 16 - 1
 ## 9B: 8?
 
-case "$1" in 
-	0.8B) ACTIVE="McGill-NLP/AfriqueQwen3.5-0.8B-50Langs" ;;
-	0.8B_plain) ACTIVE="Qwen/Qwen3.5-0.8B" ;;
-	4B) ACTIVE="McGill-NLP/AfriqueQwen3.5-4B-50Langs-Instruct-v1" ;;
-	4B_plain) ACTIVE="Qwen/Qwen3.5-4B" ;;
-	9B) ACTIVE="McGill-NLP/AfriqueQwen3.5-9B-50Langs-Instruct-v1" ;;
-	9B_plain) ACTIVE="Qwen/Qwen3.5-9B" ;;
-	*) echo "Arg 1 requires: $0 <0.8B|4B|9B|14B|27B> [smoke|raw|smoke_offline|raw_offline]"; exit 1 ;;
-esac
+cd "$(dirname "$0")"
+source models.sh
+
+# <model>        -> HuggingFace model (see models.sh)
+# <model>_sft    -> fine-tuned model from sft.sh (sft_models/<name>_sft)
+# sft_smoke      -> result of ./sft.sh <model> smoke
+usage() { echo "Arg 1 requires: $0 <$MODEL_NAMES | <model>_sft | sft_smoke> [smoke|raw|smoke_offline|raw_offline]"; exit 1; }
+
+if [ "$1" == "sft_smoke" ]; then
+	ACTIVE="sft_models/smoke_test"
+elif [[ "$1" == *_sft ]]; then
+	ACTIVE=$(sft_dir "${1%_sft}") || usage
+else
+	ACTIVE=$(model_id "$1") || usage
+fi
+if [[ "$ACTIVE" == sft_models/* ]] && [ ! -d "$ACTIVE" ]; then
+	echo "$ACTIVE does not exist - train it first with ./sft.sh"; exit 1
+fi
 
 case "$2" in
 	smoke_offline)
