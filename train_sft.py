@@ -47,8 +47,8 @@ def parse_args():
                    help="random: one of the 5 prompt templates per document; all: every template (5x data)")
     p.add_argument("--out", required=True)
     p.add_argument("--epochs", type=float, default=2)
-    p.add_argument("--lr", type=float, default=1e-5)
-    p.add_argument("--batch_size", type=int, default=8)
+    p.add_argument("--lr", type=float, default=None, help="default: 2e-4 with LoRA, 1e-5 with --full")
+    p.add_argument("--batch_size", type=int, default=4)
     p.add_argument("--global_batch", type=int, default=32,
                    help="effective batch size (batch_size x grad_accum x n_gpus), grad_accum is derived from it")
     p.add_argument("--grad_accum", type=int, default=None, help="optional: set explicitly instead of --global_batch")
@@ -58,8 +58,10 @@ def parse_args():
     p.add_argument("--limit", type=int, default=None, help="max docs per task and split (for smoke tests)")
     p.add_argument("--no_grad_ckpt", action="store_true", help="disable gradient checkpointing (faster, more VRAM)")
     p.add_argument("--seed", type=int, default=None, help="default: 42 + number of earlier rounds")
-    p.add_argument("--bf16_weights", action="store_true",
-                   help="keep weights in bf16 (less VRAM, e.g. for 4B/9B). Default: fp32 weights + bf16 autocast")
+    p.add_argument("--full", action="store_true",
+                   help="full fine-tune instead of LoRA (fp32 weights + Adam: ~13 GB for 0.8B, needs >=24 GB GPUs)")
+    p.add_argument("--lora_r", type=int, default=64)
+    p.add_argument("--lora_alpha", type=int, default=128)
     p.add_argument("--dry_run", action="store_true")
     return p.parse_args()
 
@@ -154,6 +156,11 @@ def encode(tok, ctx, cont, max_len):
 
 
 class Collator:
+    """Pads to the right. To save memory, logits are only computed at the positions that predict
+    an answer token (logits_to_keep): Qwen's vocabulary (~248k) would otherwise need GBs for the logits.
+    labels are returned already aligned to those positions, with a leading -100 column
+    (so the Trainer's token count is the same with and without label shifting)."""
+
     def __init__(self, pad_id):
         self.pad_id = pad_id
 
@@ -165,11 +172,26 @@ class Collator:
             ids.append(b["input_ids"] + [self.pad_id] * pad)
             labels.append(b["labels"] + [-100] * pad)
             mask.append([1] * len(b["input_ids"]) + [0] * pad)
+        labels = torch.tensor(labels)
+        tgt = labels[:, 1:]                                         # token p+1 is predicted at position p
+        keep = (tgt != -100).any(0).nonzero().squeeze(1)            # positions with loss in any example
+        kept_labels = torch.cat([torch.full((len(batch), 1), -100), tgt[:, keep]], dim=1)
         return {
             "input_ids": torch.tensor(ids),
-            "labels": torch.tensor(labels),
             "attention_mask": torch.tensor(mask),
+            "logits_to_keep": keep,
+            "labels": kept_labels,
         }
+
+
+def answer_loss(outputs, labels, num_items_in_batch=None):
+    """Cross-entropy on the kept positions (see Collator), normalised like the HF default loss."""
+    logits = outputs.logits.float()
+    tgt = labels[:, 1:].to(logits.device)
+    loss = torch.nn.functional.cross_entropy(
+        logits.reshape(-1, logits.size(-1)), tgt.reshape(-1), ignore_index=-100, reduction="sum")
+    n = num_items_in_batch if num_items_in_batch is not None else (tgt != -100).sum()
+    return loss / n
 
 
 def main():
@@ -209,11 +231,28 @@ def main():
     log(f"[train] GPUs: {WORLD_SIZE}, batch/GPU: {args.batch_size}, grad_accum: {args.grad_accum}, "
         f"effective batch: {args.batch_size * args.grad_accum * WORLD_SIZE}")
 
+    if args.lr is None:
+        args.lr = 1e-5 if args.full else 2e-4
+    log(f"[train] mode: {'full fine-tune' if args.full else f'LoRA r={args.lora_r}'}, lr: {args.lr}")
+
+    # full: fp32 weights + bf16 autocast (bf16 weights would swallow small updates)
+    # LoRA: base frozen in bf16, adapters in fp32
     model = AutoModelForCausalLM.from_pretrained(
-        args.model, dtype=torch.bfloat16 if args.bf16_weights else torch.float32)
+        args.model, dtype=torch.float32 if args.full else torch.bfloat16)
+    model.config.use_cache = False
     if not args.no_grad_ckpt:
-        model.gradient_checkpointing_enable()
-        model.config.use_cache = False
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    if not args.full:
+        try:
+            from peft import LoraConfig, get_peft_model
+        except ImportError:
+            raise SystemExit("peft is missing: source .venv/bin/activate && uv pip install peft")
+        model.enable_input_require_grads()
+        model = get_peft_model(model, LoraConfig(
+            r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.05,
+            target_modules="all-linear", task_type="CAUSAL_LM"))
+        if IS_MAIN:
+            model.print_trainable_parameters()
 
     targs = TrainingArguments(
         output_dir=args.out + ".trainer_tmp",
@@ -231,13 +270,18 @@ def main():
         report_to="none",
         remove_unused_columns=False,
         dataloader_num_workers=2,
+        ddp_find_unused_parameters=False,
         seed=args.seed,
     )
-    trainer = Trainer(model=model, args=targs, train_dataset=data, data_collator=Collator(tok.pad_token_id))
+    trainer = Trainer(model=model, args=targs, train_dataset=data,
+                      data_collator=Collator(tok.pad_token_id), compute_loss_func=answer_loss)
     trainer.train()
     if not trainer.is_world_process_zero():
         return
 
+    # LoRA: merge adapters into the weights -> normal HF model for lm_eval
+    if not args.full:
+        model = model.merge_and_unload()
     # save in bf16, first to .tmp (the old folder may still be in use as the source)
     model.config.use_cache = True
     model = model.to(torch.bfloat16)
