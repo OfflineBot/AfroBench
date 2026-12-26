@@ -26,6 +26,15 @@ from collections import Counter, defaultdict
 
 import torch
 
+# multi-GPU: started via torchrun (DDP, one process per GPU). Only rank 0 logs and saves.
+WORLD_SIZE = int(os.environ.get("WORLD_SIZE", 1))
+IS_MAIN = int(os.environ.get("RANK", 0)) == 0
+
+
+def log(*a, **k):
+    if IS_MAIN:
+        print(*a, **k, flush=True)
+
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -40,7 +49,9 @@ def parse_args():
     p.add_argument("--epochs", type=float, default=2)
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--batch_size", type=int, default=8)
-    p.add_argument("--grad_accum", type=int, default=4)
+    p.add_argument("--global_batch", type=int, default=32,
+                   help="effective batch size (batch_size x grad_accum x n_gpus), grad_accum is derived from it")
+    p.add_argument("--grad_accum", type=int, default=None, help="optional: set explicitly instead of --global_batch")
     p.add_argument("--warmup_steps", type=int, default=100)
     p.add_argument("--max_len", type=int, default=1024)
     p.add_argument("--max_steps", type=int, default=-1)
@@ -68,7 +79,7 @@ def build_examples(args):
 
     tm = TaskManager()
     tasks = list(leaf_tasks(tm.load_task_or_group(args.tasks)))
-    print(f"[data] {len(tasks)} harness tasks loaded")
+    log(f"[data] {len(tasks)} harness tasks loaded")
 
     # key (task without _prompt_N, split, doc index) -> candidates from the various prompt templates
     groups = defaultdict(list)
@@ -120,7 +131,7 @@ def build_examples(args):
             examples.append({"family": key[0].split("_")[0], "ctx": ctx, "cont": cont})
             stats[f"family:{key[0].split('_')[0]}"] += 1
 
-    print(f"[data] {len(examples)} training examples, stats: {dict(stats)}")
+    log(f"[data] {len(examples)} training examples, stats: {dict(stats)}")
     return examples, dict(stats)
 
 
@@ -170,7 +181,7 @@ def main():
     if os.path.isfile(info_path):
         with open(info_path) as f:
             history = json.load(f).get("history", [])
-        print(f"[round] continuing from {args.model}, previous rounds: {len(history)}")
+        log(f"[round] continuing from {args.model}, previous rounds: {len(history)}")
     if args.seed is None:
         args.seed = 42 + len(history)
 
@@ -185,13 +196,18 @@ def main():
 
     examples, stats = build_examples(args)
     data = [e for e in (encode(tok, x["ctx"], x["cont"], args.max_len) for x in examples) if e]
-    print(f"[data] {len(data)} tokenised (dropped >max_len: {len(examples) - len(data)})")
+    log(f"[data] {len(data)} tokenised (dropped >max_len: {len(examples) - len(data)})")
 
     for x in random.sample(examples, min(3, len(examples))):
-        print("-" * 60, f"\n[{x['family']}] PROMPT:\n{x['ctx']!r}\nANSWER: {x['cont']!r}")
-    print("-" * 60)
+        log("-" * 60, f"\n[{x['family']}] PROMPT:\n{x['ctx']!r}\nANSWER: {x['cont']!r}")
+    log("-" * 60)
     if args.dry_run:
         return
+
+    if args.grad_accum is None:
+        args.grad_accum = max(1, args.global_batch // (args.batch_size * WORLD_SIZE))
+    log(f"[train] GPUs: {WORLD_SIZE}, batch/GPU: {args.batch_size}, grad_accum: {args.grad_accum}, "
+        f"effective batch: {args.batch_size * args.grad_accum * WORLD_SIZE}")
 
     model = AutoModelForCausalLM.from_pretrained(
         args.model, dtype=torch.bfloat16 if args.bf16_weights else torch.float32)
@@ -219,6 +235,8 @@ def main():
     )
     trainer = Trainer(model=model, args=targs, train_dataset=data, data_collator=Collator(tok.pad_token_id))
     trainer.train()
+    if not trainer.is_world_process_zero():
+        return
 
     # save in bf16, first to .tmp (the old folder may still be in use as the source)
     model.config.use_cache = True
@@ -239,7 +257,7 @@ def main():
         os.rename(args.out, prev)
     os.rename(tmp, args.out)
     shutil.rmtree(args.out + ".trainer_tmp", ignore_errors=True)
-    print(f"[done] round {len(history)} saved to: {args.out}")
+    log(f"[done] round {len(history)} saved to: {args.out}")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 #!/bin/bash
 # SFT for topic (sib) + intent (injongointent)
 #
-#   ./sft.sh <model> <dry|smoke|full> [extra train_sft.py args]
+#   ./sft.sh <model> <dry|smoke|full> [n_gpus] [extra train_sft.py args]
 #
 #   model: 0.8B | 0.8B_plain | 4B | 4B_plain | 9B | 9B_plain   (same names as raw_bench.sh)
 #
@@ -15,17 +15,27 @@
 # Examples:
 #   ./sft.sh 0.8B_plain full                 -> sft_models/Qwen3.5-0.8B_sft
 #   ./sft.sh 0.8B full --epochs 1 --lr 5e-6  -> sft_models/AfriqueQwen3.5-0.8B-50Langs_sft
+#   ./sft.sh 0.8B_plain full 4               -> DDP on 4 GPUs (torchrun)
 #   ./raw_bench.sh 0.8B_plain_sft raw        -> evaluate it
+#
+# n_gpus: default 1. Multi-GPU always runs as DDP (one process per GPU) - plain multi-GPU
+# DataParallel crashes in the Triton kernels of Qwen3.5 (autotuner is not thread-safe).
+# Which GPUs: CUDA_VISIBLE_DEVICES=2,3 ./sft.sh 0.8B_plain full 2
+# The effective batch stays 32 (grad_accum is adjusted automatically).
 
 cd "$(dirname "$0")"
 source models.sh
 source .venv/bin/activate
 
-usage() { echo "usage: $0 <$MODEL_NAMES> <dry|smoke|full> [extra train_sft.py args]"; exit 1; }
+usage() { echo "usage: $0 <$MODEL_NAMES> <dry|smoke|full> [n_gpus] [extra train_sft.py args]"; exit 1; }
 
 BASE_ID=$(model_id "$1") || usage
 MODE="$2"
+SFT_KEY="$1"
 shift 2 || usage
+
+GPUS=1
+if [[ "$1" =~ ^[0-9]+$ ]]; then GPUS="$1"; shift; fi
 
 case "$MODE" in
 	dry)
@@ -34,7 +44,7 @@ case "$MODE" in
 		START="$BASE_ID"; OUT="sft_models/smoke_test"; EXTRA="--limit 20 --max_steps 10"
 		rm -rf "$OUT" "$OUT.prev" ;;
 	full)
-		OUT=$(sft_dir "$1")
+		OUT=$(sft_dir "$SFT_KEY")
 		if [ -d "$OUT" ]; then
 			START="$OUT"; echo ">> $OUT exists -> continuing training (next round)"
 		else
@@ -45,7 +55,17 @@ case "$MODE" in
 esac
 
 mkdir -p sft_models
-python train_sft.py --model "$START" --out "$OUT" $EXTRA "$@"
+if [ "$GPUS" -gt 1 ] && [ "$MODE" != "dry" ]; then
+	LAUNCH="torchrun --standalone --nproc_per_node $GPUS"
+else
+	LAUNCH="python"
+	# exactly one GPU visible, otherwise the HF Trainer falls back to DataParallel
+	if [ -z "$CUDA_VISIBLE_DEVICES" ]; then export CUDA_VISIBLE_DEVICES=0; fi
+	export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES%%,*}"
+fi
+echo ">> GPUs: $GPUS (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-all}) -> $LAUNCH"
+
+$LAUNCH train_sft.py --model "$START" --out "$OUT" $EXTRA "$@"
 RC=$?
 
 # raw_bench caches results per model folder name -> after training the old cache would be wrong
