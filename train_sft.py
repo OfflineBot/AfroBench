@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """
-SFT (benchmark tuning) for AfroBench-Lite tasks, starting with topic (sib) and intent (injongointent).
+SFT (benchmark tuning) for AfroBench-Lite: focus on topic (sib) and intent (injongointent),
+with "replay" examples of the other Lite tasks so the model does not forget them.
 
-Training examples are built directly from the lm-evaluation-harness task configs, so prompt,
-label and tokenisation are exactly what raw_bench.sh evaluates later:
-    prompt = task.doc_to_text(doc)            (0-shot, no chat template)
-    answer = target_delimiter + correct label  (e.g. " sports")
+Why replay: round 1 (focus tasks only, strong settings) made the model answer EVERY prompt
+with a label ("science science science ...") -> translation and math collapsed.
+
+Training examples are built directly from the lm-evaluation-harness task configs, so the prompts
+are exactly what raw_bench.sh evaluates later (0-shot, no chat template):
+  multiple choice : prompt + target_delimiter + correct label   (tokenised like lm_eval loglikelihood)
+  generation      : prompt + reference answer                    (tokenised like lm_eval generation)
 Loss is computed on the answer (+ EOS) only.
 
-Only non-test splits are used (train + validation by default). In addition, every training text
-that also appears in the task's test split is dropped (leak protection).
+Only non-test splits are used (train / validation / dev). In addition, every training document
+whose prompt also appears in the task's test split is dropped (leak protection).
+belebele has no non-test split and is therefore not in the replay set.
 
 Normally started via sft.sh. Continuing training: if --model is a folder written by this
 script (contains sft_info.json), its round history is carried over and each round gets its own
-seed (= different prompt templates per document).
-Saving: first to <out>.tmp, then the old <out> becomes <out>.prev and .tmp becomes <out>.
+seed. Saving: first to <out>.tmp, then the old <out> becomes <out>.prev and .tmp becomes <out>.
 """
 import argparse
 import json
@@ -26,7 +30,7 @@ from collections import Counter, defaultdict
 
 import torch
 
-SCRIPT_VERSION = "lora-answer-loss-v3"
+SCRIPT_VERSION = "replay-v4"
 
 # multi-GPU: started via torchrun (DDP, one process per GPU). Only rank 0 logs and saves.
 WORLD_SIZE = int(os.environ.get("WORLD_SIZE", 1))
@@ -42,15 +46,22 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
     p.add_argument("--tasks", nargs="+", default=["sib_tasks", "injongointent_tasks"],
-                   help="lm_eval tasks/tags/groups whose train data is used")
-    p.add_argument("--splits", nargs="+", default=["train", "validation"],
+                   help="focus tasks: all their non-test data is used")
+    p.add_argument("--replay_tasks", nargs="+",
+                   default=["african_flores_tasks", "afrixnli_tasks", "afrimmlu_tasks", "afrimgsm_cot_tasks"],
+                   help="other Lite tasks mixed in so the model keeps those abilities")
+    p.add_argument("--replay_frac", type=float, default=0.5,
+                   help="replay examples = this x number of focus examples, spread evenly over the "
+                        "replay task families (0 = no replay)")
+    p.add_argument("--splits", nargs="+", default=["train", "validation", "dev"],
                    help="splits used for training (the test split is always excluded)")
     p.add_argument("--prompt_mode", choices=["random", "all"], default="random",
                    help="random: one of the 5 prompt templates per document; all: every template (5x data)")
     p.add_argument("--out", required=True)
-    p.add_argument("--epochs", type=float, default=2)
-    p.add_argument("--lr", type=float, default=None, help="default: 2e-4 with LoRA, 1e-5 with --full")
-    p.add_argument("--batch_size", type=int, default=4)
+    p.add_argument("--epochs", type=float, default=1)
+    p.add_argument("--lr", type=float, default=None, help="default: 5e-5 with LoRA, 1e-5 with --full")
+    p.add_argument("--batch_size", type=int, default=2,
+                   help="per GPU; 2 because translation/math answers are long (logits over 248k vocab)")
     p.add_argument("--global_batch", type=int, default=32,
                    help="effective batch size (batch_size x grad_accum x n_gpus), grad_accum is derived from it")
     p.add_argument("--grad_accum", type=int, default=None, help="optional: set explicitly instead of --global_batch")
@@ -62,8 +73,8 @@ def parse_args():
     p.add_argument("--seed", type=int, default=None, help="default: 42 + number of earlier rounds")
     p.add_argument("--full", action="store_true",
                    help="full fine-tune instead of LoRA (fp32 weights + Adam: ~13 GB for 0.8B, needs >=24 GB GPUs)")
-    p.add_argument("--lora_r", type=int, default=64)
-    p.add_argument("--lora_alpha", type=int, default=128)
+    p.add_argument("--lora_r", type=int, default=16)
+    p.add_argument("--lora_alpha", type=int, default=32)
     p.add_argument("--dry_run", action="store_true")
     return p.parse_args()
 
@@ -78,32 +89,25 @@ def leaf_tasks(d):
             yield v
 
 
-def build_examples(args):
-    from lm_eval.tasks import TaskManager
-
-    tm = TaskManager()
-    tasks = list(leaf_tasks(tm.load_task_or_group(args.tasks)))
-    log(f"[data] {len(tasks)} harness tasks loaded")
-
-    # key (task without _prompt_N, split, doc index) -> candidates from the various prompt templates
+def collect(tasks, args, stats):
+    """All usable (non-test) training candidates of the given harness tasks.
+    Returns {(task without _prompt_N, split, doc index): [example per prompt template]}"""
     groups = defaultdict(list)
-    stats = Counter()
-    test_texts_cache = {}
-
     for task in tasks:
         name = task.config.task
         m = re.match(r"^(.*)_prompt_(\d+)$", name)
         base = m.group(1) if m else name
         test_split = task.config.test_split or "test"
         ds = task.dataset
+        gen = task.config.output_type == "generate_until"
 
-        # leak protection: texts from the test split
-        cache_key = (task.config.dataset_path, task.config.dataset_name)
-        if cache_key not in test_texts_cache:
-            test_texts_cache[cache_key] = (
-                {str(x).strip() for x in ds[test_split]["text"]} if test_split in ds else set()
-            )
-        test_texts = test_texts_cache[cache_key]
+        # leak protection: prompts of the test split of exactly this task
+        test_prompts = set()
+        if test_split in ds:
+            test_docs = ds[test_split]
+            if task.config.process_docs is not None:
+                test_docs = task.config.process_docs(test_docs)
+            test_prompts = {task.doc_to_text(d) for d in test_docs}
 
         for split in args.splits:
             if split == test_split or split not in ds:
@@ -114,40 +118,88 @@ def build_examples(args):
             for i, doc in enumerate(docs):
                 if args.limit is not None and i >= args.limit:
                     break
-                if str(doc.get("text", "")).strip() in test_texts:
+                ctx = task.doc_to_text(doc)
+                if ctx in test_prompts:
                     stats["dropped_in_test"] += 1
                     continue
-                ctx = task.doc_to_text(doc)
-                choices = task.doc_to_choice(doc)
                 tgt = task.doc_to_target(doc)
-                label = choices[tgt] if isinstance(tgt, int) else str(tgt)
-                if label not in choices:
-                    stats["dropped_bad_label"] += 1
-                    continue
-                cont = task.config.target_delimiter + label
-                groups[(base, split, i)].append((ctx, cont))
+                if gen:
+                    answer = str(tgt).strip()
+                    if not answer:
+                        stats["dropped_empty_answer"] += 1
+                        continue
+                    # prompt ends with a space (flores "Hausa: ") -> answer follows directly,
+                    # otherwise (afrimgsm "...Answer:") with the delimiter, like lm_eval few-shot
+                    if not ctx[-1:].isspace():
+                        answer = task.config.target_delimiter + answer
+                else:
+                    choices = task.doc_to_choice(doc)
+                    label = choices[tgt] if isinstance(tgt, int) else str(tgt)
+                    if label not in choices:
+                        stats["dropped_bad_label"] += 1
+                        continue
+                    answer = task.config.target_delimiter + label
+                groups[(base, split, i)].append({"family": base.split("_")[0], "ctx": ctx,
+                                                 "cont": answer, "gen": gen})
+    return groups
 
+
+def build_examples(args):
+    from lm_eval.tasks import TaskManager
+
+    tm = TaskManager()
+    stats = Counter()
     rng = random.Random(args.seed)
-    examples = []
-    for key, cands in groups.items():
-        picked = cands if args.prompt_mode == "all" else [rng.choice(cands)]
-        for ctx, cont in picked:
-            examples.append({"family": key[0].split("_")[0], "ctx": ctx, "cont": cont})
-            stats[f"family:{key[0].split('_')[0]}"] += 1
 
-    log(f"[data] {len(examples)} training examples, stats: {dict(stats)}")
+    def pick(groups):
+        out = []
+        for cands in groups.values():
+            out.extend(cands if args.prompt_mode == "all" else [rng.choice(cands)])
+        return out
+
+    # focus tasks: everything
+    focus_tasks = list(leaf_tasks(tm.load_task_or_group(args.tasks)))
+    log(f"[data] focus: {len(focus_tasks)} harness tasks")
+    examples = pick(collect(focus_tasks, args, stats))
+    n_focus = len(examples)
+
+    # replay tasks: a sample, spread evenly over the families (flores, afrixnli, ...)
+    if args.replay_frac > 0 and args.replay_tasks:
+        replay_tasks = list(leaf_tasks(tm.load_task_or_group(args.replay_tasks)))
+        log(f"[data] replay: {len(replay_tasks)} harness tasks")
+        by_family = defaultdict(list)
+        for ex in pick(collect(replay_tasks, args, stats)):
+            by_family[ex["family"]].append(ex)
+        budget = int(args.replay_frac * n_focus)
+        # small families first, their unused budget goes to the others
+        for k, (fam, exs) in enumerate(sorted(by_family.items(), key=lambda kv: len(kv[1]))):
+            quota = budget // (len(by_family) - k)
+            take = rng.sample(exs, min(quota, len(exs)))
+            budget -= len(take)
+            examples.extend(take)
+            stats[f"replay_available:{fam}"] = len(exs)
+
+    for ex in examples:
+        stats[f"family:{ex['family']}"] += 1
+    log(f"[data] {len(examples)} training examples ({n_focus} focus), stats: {dict(stats)}")
     return examples, dict(stats)
 
 
-# ---------------------------------------------------------------- tokenisation (like lm_eval HFLM._encode_pair)
-def encode(tok, ctx, cont, max_len):
-    n_spaces = len(ctx) - len(ctx.rstrip())
-    if n_spaces > 0:
-        cont = ctx[-n_spaces:] + cont
-        ctx = ctx[:-n_spaces]
-    whole = tok(ctx + cont, add_special_tokens=False)["input_ids"]
-    ctx_ids = tok(ctx, add_special_tokens=False)["input_ids"]
-    cont_ids = whole[len(ctx_ids):]
+# ---------------------------------------------------------------- tokenisation like lm_eval
+def encode(tok, ctx, cont, gen, max_len):
+    if gen:
+        # generation: lm_eval feeds the prompt as-is and the model continues -> tokenise separately
+        ctx_ids = tok(ctx, add_special_tokens=False)["input_ids"]
+        cont_ids = tok(cont, add_special_tokens=False)["input_ids"]
+    else:
+        # multiple choice: like HFLM._encode_pair (trailing whitespace moves into the continuation)
+        n_spaces = len(ctx) - len(ctx.rstrip())
+        if n_spaces > 0:
+            cont = ctx[-n_spaces:] + cont
+            ctx = ctx[:-n_spaces]
+        whole = tok(ctx + cont, add_special_tokens=False)["input_ids"]
+        ctx_ids = tok(ctx, add_special_tokens=False)["input_ids"]
+        cont_ids = whole[len(ctx_ids):]
     if not cont_ids:
         return None
     input_ids = ctx_ids + cont_ids + [tok.eos_token_id]
@@ -223,11 +275,14 @@ def main():
         tok.pad_token = tok.eos_token
 
     examples, stats = build_examples(args)
-    data = [e for e in (encode(tok, x["ctx"], x["cont"], args.max_len) for x in examples) if e]
+    data = [e for e in (encode(tok, x["ctx"], x["cont"], x["gen"], args.max_len) for x in examples) if e]
     log(f"[data] {len(data)} tokenised (dropped >max_len: {len(examples) - len(data)})")
 
-    for x in random.sample(examples, min(3, len(examples))):
-        log("-" * 60, f"\n[{x['family']}] PROMPT:\n{x['ctx']!r}\nANSWER: {x['cont']!r}")
+    shown = {}
+    for x in random.sample(examples, len(examples)):
+        shown.setdefault(x["family"], x)
+    for x in shown.values():   # one example per family
+        log("-" * 60, f"\n[{x['family']}] PROMPT:\n{x['ctx'][-400:]!r}\nANSWER: {x['cont'][:300]!r}")
     log("-" * 60)
     if args.dry_run:
         return
@@ -238,7 +293,7 @@ def main():
         f"effective batch: {args.batch_size * args.grad_accum * WORLD_SIZE}")
 
     if args.lr is None:
-        args.lr = 1e-5 if args.full else 2e-4
+        args.lr = 1e-5 if args.full else 5e-5
     log(f"[train] mode: {'full fine-tune' if args.full else f'LoRA r={args.lora_r}'}, lr: {args.lr}")
 
     # full: fp32 weights + bf16 autocast (bf16 weights would swallow small updates)

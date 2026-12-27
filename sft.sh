@@ -1,19 +1,20 @@
 #!/bin/bash
 # SFT for topic (sib) + intent (injongointent)
 #
-#   ./sft.sh <model> <dry|smoke|full> [n_gpus] [extra train_sft.py args]
+#   ./sft.sh <model> <dry|smoke|fresh|full> [n_gpus] [extra train_sft.py args]
 #
 #   model: 0.8B | 0.8B_plain | 4B | 4B_plain | 9B | 9B_plain   (same names as raw_bench.sh)
 #
 #   dry    -> build the data and print examples only, no training
 #   smoke  -> quick test (few docs, 10 steps) into sft_models/smoke_test (always from the base model)
+#   fresh  -> real training from the BASE model into sft_models/<model name>_sft
+#             (an existing folder is replaced, the old one is kept as <folder>.prev)
 #   full   -> real training into sft_models/<model name>_sft
 #             if that folder already exists, training CONTINUES from it (next round).
 #             The previous round is kept as <folder>.prev
-#             To start over: delete the folder (rm -rf sft_models/<name>_sft)
 #
 # Examples:
-#   ./sft.sh 0.8B_plain full                 -> sft_models/Qwen3.5-0.8B_sft
+#   ./sft.sh 0.8B_plain fresh 8              -> sft_models/Qwen3.5-0.8B_sft (from the base model)
 #   ./sft.sh 0.8B full --epochs 1 --lr 5e-6  -> sft_models/AfriqueQwen3.5-0.8B-50Langs_sft
 #   ./sft.sh 0.8B_plain full 4               -> DDP on 4 GPUs (torchrun)
 #   ./raw_bench.sh 0.8B_plain_sft raw        -> evaluate it
@@ -27,7 +28,7 @@ cd "$(dirname "$0")"
 source models.sh
 source .venv/bin/activate
 
-usage() { echo "usage: $0 <$MODEL_NAMES> <dry|smoke|full> [n_gpus] [extra train_sft.py args]"; exit 1; }
+usage() { echo "usage: $0 <$MODEL_NAMES> <dry|smoke|fresh|full> [n_gpus] [extra train_sft.py args]"; exit 1; }
 
 BASE_ID=$(model_id "$1") || usage
 MODE="$2"
@@ -43,10 +44,18 @@ case "$MODE" in
 	smoke)
 		START="$BASE_ID"; OUT="sft_models/smoke_test"; EXTRA="--limit 20 --max_steps 10"
 		rm -rf "$OUT" "$OUT.prev" ;;
+	fresh)
+		OUT=$(sft_dir "$SFT_KEY")
+		START="$BASE_ID"; echo ">> fresh training from $BASE_ID -> $OUT"
+		[ -d "$OUT" ] && echo ">> existing $OUT will be moved to $OUT.prev at the end"
+		EXTRA="" ;;
 	full)
 		OUT=$(sft_dir "$SFT_KEY")
 		if [ -d "$OUT" ]; then
-			START="$OUT"; echo ">> $OUT exists -> continuing training (next round)"
+			START="$OUT"
+			echo ">> $OUT exists -> CONTINUING training on it (round $(( $(grep -o '"rounds": [0-9]*' "$OUT/sft_info.json" | grep -o '[0-9]*$') + 1 )))"
+			echo ">> (use 'fresh' to start again from the base model) - starting in 10 s, Ctrl+C to abort"
+			sleep 10
 		else
 			START="$BASE_ID"; echo ">> new training from $BASE_ID -> $OUT"
 		fi
