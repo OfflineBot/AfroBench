@@ -1,5 +1,7 @@
 #!/bin/bash
 
+# batch_size: BATCH=64 ./raw_bench.sh ... (default 1)
+#   do NOT use "auto": crashes on this machine (see BIZON_PERFORMANCE_NOTES.md)
 # batch_size orientation:
 ## 0.4B: 64
 ## 4B: 16 - 1
@@ -55,7 +57,7 @@ $MULTI_TASK lm_eval \
 	--model hf \
 	--model_args pretrained=$ACTIVE,dtype=float16$PARALLEL \
 	--tasks afrobench_lite \
-	--batch_size 1 \
+	--batch_size ${BATCH:-1} \
 	--gen_kwargs do_sample=False \
 	--use_cache results/cache/$(basename $ACTIVE) \
 	$LIMIT --output_path $OUT

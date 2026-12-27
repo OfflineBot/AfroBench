@@ -68,8 +68,9 @@ echo ">> GPUs: $GPUS (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-all}) -> $LAU
 $LAUNCH train_sft.py --model "$START" --out "$OUT" $EXTRA "$@"
 RC=$?
 
-# raw_bench caches results per model folder name -> after training the old cache would be wrong
-rm -rf "results/cache/$(basename "$OUT")"
+# raw_bench caches the model answers per model name (results/cache/<name>_rank<r>.db)
+# -> after training the old answers would be reused, so delete them
+rm -f "results/cache/$(basename "$OUT")"_rank*.db
 
 if [ "$MODE" != "dry" ]; then
 	if [ $RC -eq 0 ]; then STATUS="SFT done: $OUT"; else STATUS="SFT failed: $OUT"; fi

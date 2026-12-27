@@ -26,6 +26,8 @@ from collections import Counter, defaultdict
 
 import torch
 
+SCRIPT_VERSION = "lora-answer-loss-v3"
+
 # multi-GPU: started via torchrun (DDP, one process per GPU). Only rank 0 logs and saves.
 WORLD_SIZE = int(os.environ.get("WORLD_SIZE", 1))
 IS_MAIN = int(os.environ.get("RANK", 0)) == 0
@@ -188,6 +190,9 @@ def answer_loss(outputs, labels, num_items_in_batch=None):
     """Cross-entropy on the kept positions (see Collator), normalised like the HF default loss."""
     logits = outputs.logits.float()
     tgt = labels[:, 1:].to(logits.device)
+    if logits.shape[1] != tgt.shape[1]:
+        raise RuntimeError(f"logits_to_keep was not applied by the model: logits {tuple(logits.shape)}, "
+                           f"labels {tuple(tgt.shape)}")
     loss = torch.nn.functional.cross_entropy(
         logits.reshape(-1, logits.size(-1)), tgt.reshape(-1), ignore_index=-100, reduction="sum")
     n = num_items_in_batch if num_items_in_batch is not None else (tgt != -100).sum()
@@ -196,6 +201,7 @@ def answer_loss(outputs, labels, num_items_in_batch=None):
 
 def main():
     args = parse_args()
+    log(f"[version] train_sft.py {SCRIPT_VERSION}")
 
     # earlier rounds (when continuing from an SFT folder)
     history = []
@@ -273,7 +279,15 @@ def main():
         ddp_find_unused_parameters=False,
         seed=args.seed,
     )
-    trainer = Trainer(model=model, args=targs, train_dataset=data,
+    class AnswerTrainer(Trainer):
+        # compute the loss ourselves: labels never go to the model (otherwise HF computes full logits)
+        def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+            labels = inputs.pop("labels")
+            outputs = model(**inputs)
+            loss = answer_loss(outputs, labels, num_items_in_batch)
+            return (loss, outputs) if return_outputs else loss
+
+    trainer = AnswerTrainer(model=model, args=targs, train_dataset=data,
                       data_collator=Collator(tok.pad_token_id), compute_loss_func=answer_loss)
     trainer.train()
     if not trainer.is_world_process_zero():
@@ -291,7 +305,10 @@ def main():
     tok.save_pretrained(tmp)
     history.append({"round": len(history) + 1, "started_from": args.model, "args": vars(args),
                     "n_train": len(data), "stats": stats,
-                    "final_loss": trainer.state.log_history[-1].get("train_loss")})
+                    "final_loss": trainer.state.log_history[-1].get("train_loss"),
+                    "loss_curve": [{"step": h["step"], "epoch": round(h.get("epoch", 0), 3), "loss": h["loss"],
+                                    "lr": h.get("learning_rate")}
+                                   for h in trainer.state.log_history if "loss" in h]})
     with open(os.path.join(tmp, "sft_info.json"), "w") as f:
         json.dump({"base_model": history[0]["started_from"], "rounds": len(history),
                    "history": history}, f, indent=2)
