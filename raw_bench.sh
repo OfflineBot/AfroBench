@@ -1,6 +1,9 @@
 #!/bin/bash
 
-# batch_size: BATCH=64 ./raw_bench.sh ... (default 1)
+# batch_size: BATCH=64 MIN_BATCH=8 ./raw_bench.sh ...   (defaults: BATCH=64, MIN_BATCH=8)
+#   on CUDA OOM the run is repeated with half the batch (64 -> 32 -> 16 -> 8 ...)
+#   until MIN_BATCH; finished requests come from the cache, so nothing is lost.
+#   Other errors are not retried (a smaller batch would not help).
 #   do NOT use "auto": crashes on this machine (see BIZON_PERFORMANCE_NOTES.md)
 # batch_size orientation:
 ## 0.4B: 64
@@ -53,24 +56,46 @@ fi
 
 mkdir -p results/cache
 
-$MULTI_TASK lm_eval \
-	--model hf \
-	--model_args pretrained=$ACTIVE,dtype=float16$PARALLEL \
-	--tasks afrobench_lite \
-	--batch_size ${BATCH:-1} \
-	--gen_kwargs do_sample=False \
-	--use_cache results/cache/$(basename $ACTIVE) \
-	$LIMIT --output_path $OUT
+notify() {
+	curl -sG "https://offlinebot.app/api/notify-me" \
+		--data-urlencode "user=offlinebot" \
+		--data-urlencode "title=$1" \
+		--data-urlencode "message=$2"
+	echo
+}
 
-RC=$?
+B=${BATCH:-64}
+MIN_B=${MIN_BATCH:-8}
+TRYLOG=$(mktemp /tmp/raw_bench.XXXXXX.log)
+trap 'rm -f "$TRYLOG"' EXIT
 
-if [ $RC -eq 0 ]; then
-	STATUS="Done"
-else
-	STATUS="Failed"
-fi
+while true; do
+	echo "[raw_bench] $(date '+%F %T') start with batch_size $B (min $MIN_B)"
+	$MULTI_TASK lm_eval \
+		--model hf \
+		--model_args pretrained=$ACTIVE,dtype=float16$PARALLEL \
+		--tasks afrobench_lite \
+		--batch_size $B \
+		--gen_kwargs do_sample=False \
+		--use_cache results/cache/$(basename $ACTIVE) \
+		$LIMIT --output_path $OUT 2>&1 | tee "$TRYLOG"
+	RC=${PIPESTATUS[0]}
 
-curl -sG "https://offlinebot.app/api/notify-me" \
-        --data-urlencode "user=offlinebot" \
-        --data-urlencode "title=Bizon-Server" \
-        --data-urlencode "message=$STATUS"
+	if [ $RC -eq 0 ]; then
+		notify "Bizon-Server" "Eval done: $(basename $ACTIVE) (batch $B)"
+		exit 0
+	fi
+	if ! grep -qE "OutOfMemoryError|CUDA out of memory" "$TRYLOG"; then
+		notify "Bizon-Server" "Eval failed (no OOM): $(basename $ACTIVE) batch $B"
+		exit $RC
+	fi
+	NEXT=$((B / 2))
+	if [ $NEXT -lt $MIN_B ] || [ $NEXT -lt 1 ]; then
+		notify "Bizon-Server" "Eval failed: OOM at batch $B, min $MIN_B reached"
+		exit $RC
+	fi
+	echo "[raw_bench] OOM with batch $B -> retry with $NEXT"
+	notify "Bizon-Fail-New-Try-$NEXT" "failed with batch $B; next try with $NEXT"
+	B=$NEXT
+	sleep 20   # let the crashed processes free the GPUs
+done
