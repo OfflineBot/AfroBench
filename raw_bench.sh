@@ -6,7 +6,7 @@
 #   Other errors are not retried (a smaller batch would not help).
 #   do NOT use "auto": crashes on this machine (see BIZON_PERFORMANCE_NOTES.md)
 # batch_size orientation:
-## 0.4B: 64
+## 0.8B: 64
 ## 4B: 16 - 1
 ## 9B: 8?
 
