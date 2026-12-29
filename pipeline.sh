@@ -1,7 +1,7 @@
 #!/bin/bash
 # One SFT round + evaluation in one go:
 #   ./pipeline.sh <model> <fresh|full> <n_gpus> ["<group>" "<board name>"]
-#   e.g.  nohup ./pipeline.sh 0.8B full 8 "AfriqueQwen3.5 0.8B" "AfriqueQwen3.5 0.8B SFT ({r})" &> ~/pipeline_0.8B.log &
+#   e.g.  nohup ./pipeline.sh 0.8B full 8 "Afri0.8B" "AfriqueQwen3.5 0.8B SFT ({r})" &> ~/pipeline_0.8B.log &
 #
 #   group + board name (optional, both or none): after the eval the scores are
 #   submitted to afro.offlinebot.app (results/lite/eval/upload.py) and wait in the

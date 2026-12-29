@@ -70,6 +70,8 @@ def main():
     ap.add_argument("--note", default="", help="optional note, up to 1000 chars")
     ap.add_argument("--url", default="https://afro.offlinebot.app/api")
     ap.add_argument("--dry-run", action="store_true", help="only show what would be sent")
+    ap.add_argument("--new-group", action="store_true",
+                    help="allow a group that does not exist on the board yet (otherwise: abort, likely a typo)")
     args = ap.parse_args()
 
     scores, pretrained = score(args.file)
@@ -90,6 +92,18 @@ def main():
                 sys.exit("aborted - nothing sent")
     else:
         print(f"!! could not read {args.url}/tasks ({status}: {tasks})")
+
+    # group must exist unless --new-group (catches typos like "Qwen 0.8B" vs "Qwen0.8B")
+    status, groups = request("GET", args.url + "/groups")
+    if status == 200 and isinstance(groups, list):
+        gnames = [g["name"] for g in groups]
+        if body["group"] not in gnames:
+            print(f"!! group \"{body['group']}\" is not on the board (board has: {gnames})")
+            if not args.new_group and not args.dry_run:
+                sys.exit("aborted - nothing sent (use --new-group to create it)")
+    status, models = request("GET", args.url + "/models")
+    if status == 200 and isinstance(models, list) and body["model"] in [m["name"] for m in models]:
+        print(f"note: model \"{body['model']}\" already exists - approving overwrites its scores")
 
     if args.dry_run:
         print("dry run - nothing sent")
