@@ -1,12 +1,17 @@
 #!/bin/bash
 # One SFT round + evaluation in one go:
-#   ./pipeline.sh <model> [fresh|full] [n_gpus]
-#   e.g.  nohup ./pipeline.sh 0.8B full 8 &> ~/pipeline_0.8B.log &
+#   ./pipeline.sh <model> <fresh|full> <n_gpus> ["<group>" "<board name>"]
+#   e.g.  nohup ./pipeline.sh 0.8B full 8 "AfriqueQwen3.5 0.8B" "AfriqueQwen3.5 0.8B SFT ({r})" &> ~/pipeline_0.8B.log &
+#
+#   group + board name (optional, both or none): after the eval the scores are
+#   submitted to afro.offlinebot.app (results/lite/eval/upload.py) and wait in the
+#   Approve tab. {r} in the board name is replaced by the SFT round (1, 2, ...).
 #
 # 1. waits until no other training/eval is running (no lm_eval / train_sft process)
 # 2. ./sft.sh <model> <mode> <n_gpus>         (full = continue if the _sft model exists)
 # 3. ./raw_bench.sh <model>_sft raw_offline <n_gpus>
 # 4. copies the results to results/lite/eval/<name>_r<round>.json and prints the scores
+# 5. submits them to the website (only if group + board name are given)
 #
 # Delayed start: DELAY=4h nohup ./pipeline.sh ...   (sleep before step 1)
 # Eval batch sizes: BATCHES="64 4 2" (default) - generation with 64, scoring small
@@ -15,9 +20,18 @@ cd "$(dirname "$0")"
 source models.sh
 source .venv/bin/activate
 
-MODEL=$1; MODE=${2:-full}; GPUS=${3:-8}
-model_id "$MODEL" > /dev/null || { echo "usage: $0 <$MODEL_NAMES> [fresh|full] [n_gpus]"; exit 1; }
-case "$MODE" in fresh|full) ;; *) echo "mode must be fresh or full"; exit 1 ;; esac
+USAGE="usage: $0 <$MODEL_NAMES> <fresh|full> <n_gpus> [\"<group>\" \"<board name, {r} = round>\"]"
+MODEL=$1; MODE=$2; GPUS=$3; GROUP=$4; BOARD_NAME=$5
+model_id "$MODEL" > /dev/null || { echo "$USAGE"; exit 1; }
+case "$MODE" in fresh|full) ;; *) echo "mode must be fresh or full"; echo "$USAGE"; exit 1 ;; esac
+[[ "$GPUS" =~ ^[0-9]+$ ]] || { echo "n_gpus must be a number"; echo "$USAGE"; exit 1; }
+if [ $# -gt 5 ]; then echo "too many arguments - put group and board name in quotes"; echo "$USAGE"; exit 1; fi
+if [ -n "$GROUP" ] && [ -z "$BOARD_NAME" ]; then echo "group given but no board name"; echo "$USAGE"; exit 1; fi
+if [ -n "$GROUP" ]; then
+	echo "[pipeline] will submit to the website: group \"$GROUP\", name \"$BOARD_NAME\""
+else
+	echo "[pipeline] no group/name given -> results are NOT submitted to the website"
+fi
 export BATCHES=${BATCHES:-"64 4 2"}
 
 notify() {
@@ -49,3 +63,13 @@ echo "[pipeline] results: $DEST"
 python3 results/lite/eval/script.py "$DEST" | tee /tmp/pipeline_score.txt
 OVERALL=$(grep -A1 "OVERALL" /tmp/pipeline_score.txt | grep -o '[0-9.]*' | head -1)
 notify "$NAME round $ROUND done - overall $OVERALL"
+
+if [ -n "$GROUP" ]; then
+	SUBMIT_NAME=${BOARD_NAME//\{r\}/$ROUND}
+	if python3 results/lite/eval/upload.py "$DEST" --group "$GROUP" --model "$SUBMIT_NAME" \
+			--note "pipeline: $MODEL $MODE, SFT round $ROUND"; then
+		notify "submitted \"$SUBMIT_NAME\" - approve it on the website"
+	else
+		notify "upload of \"$SUBMIT_NAME\" failed - see log"
+	fi
+fi
