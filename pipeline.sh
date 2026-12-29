@@ -14,7 +14,9 @@
 # 5. submits them to the website (only if group + board name are given)
 #
 # Delayed start: DELAY=4h nohup ./pipeline.sh ...   (sleep before step 1)
-# Eval batch sizes: BATCHES="64 4 2" (default) - generation with 64, scoring small
+# Queue: start several pipelines, they wait for each other (lock) and run one after another.
+# Eval batch sizes: BATCHES="64 2" (default) - generation with 64, scoring with 2
+#   (scoring with 4 runs out of memory on the 11 GB cards)
 
 cd "$(dirname "$0")"
 source models.sh
@@ -32,7 +34,7 @@ if [ -n "$GROUP" ]; then
 else
 	echo "[pipeline] no group/name given -> results are NOT submitted to the website"
 fi
-export BATCHES=${BATCHES:-"64 4 2"}
+export BATCHES=${BATCHES:-"64 2"}
 
 notify() {
 	curl -sG "https://offlinebot.app/api/notify-me" \
@@ -43,6 +45,13 @@ notify() {
 }
 
 if [ -n "$DELAY" ]; then echo "[pipeline] $(date '+%F %T') sleeping $DELAY"; sleep "$DELAY"; fi
+
+# queue: only one pipeline at a time - start several and they run one after another
+exec 9> /tmp/afrobench_pipeline.lock
+if ! flock -n 9; then
+	echo "[pipeline] $(date '+%F %T') another pipeline is running - queued"
+	flock 9
+fi
 
 while pgrep -f "lm_eval|train_sft.py" > /dev/null; do
 	echo "[pipeline] $(date '+%F %T') other training/eval still running - waiting"
