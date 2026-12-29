@@ -3,6 +3,9 @@
 # batch_size: BATCH=64 MIN_BATCH=8 ./raw_bench.sh ...   (defaults: BATCH=64, MIN_BATCH=8)
 #   on CUDA OOM the run is repeated with half the batch (64 -> 32 -> 16 -> 8 ...)
 #   until MIN_BATCH; finished requests come from the cache, so nothing is lost.
+# or an explicit list: BATCHES="64 4 2" ./raw_bench.sh ...
+#   (generation runs fine with 64, the scoring needs a small batch -> skip the
+#    useless steps in between)
 #   Other errors are not retried (a smaller batch would not help).
 #   do NOT use "auto": crashes on this machine (see BIZON_PERFORMANCE_NOTES.md)
 # batch_size orientation:
@@ -48,7 +51,13 @@ esac
 
 if [ "$3" != "" ]; then
 	MULTI_TASK="accelerate launch --multi-gpu --num_processes $3 -m "
-	PARALLEL=",parallelize=True"
+	# parallelize = split ONE model over several GPUs: only needed for models that
+	# do not fit on one card. For small models it only wastes ~1 GB per card
+	# (every process opens a CUDA context on every GPU).
+	case "$1" in
+		*4B*|*9B*) PARALLEL=",parallelize=True" ;;
+		*) PARALLEL="" ;;
+	esac
 else
 	MULTI_TASK=""
 	PARALLEL=""
@@ -64,13 +73,18 @@ notify() {
 	echo
 }
 
-B=${BATCH:-64}
-MIN_B=${MIN_BATCH:-8}
+if [ -z "$BATCHES" ]; then
+	B=${BATCH:-64}; MIN_B=${MIN_BATCH:-8}; BATCHES=""
+	while [ $B -ge $MIN_B ] && [ $B -ge 1 ]; do BATCHES="$BATCHES $B"; B=$((B / 2)); done
+fi
+read -ra BLIST <<< "$BATCHES"
+I=0
 TRYLOG=$(mktemp /tmp/raw_bench.XXXXXX.log)
 trap 'rm -f "$TRYLOG"' EXIT
 
 while true; do
-	echo "[raw_bench] $(date '+%F %T') start with batch_size $B (min $MIN_B)"
+	B=${BLIST[$I]}
+	echo "[raw_bench] $(date '+%F %T') start with batch_size $B (plan: ${BLIST[*]})"
 	$MULTI_TASK lm_eval \
 		--model hf \
 		--model_args pretrained=$ACTIVE,dtype=float16$PARALLEL \
@@ -89,13 +103,13 @@ while true; do
 		notify "Bizon-Server" "Eval failed (no OOM): $(basename $ACTIVE) batch $B"
 		exit $RC
 	fi
-	NEXT=$((B / 2))
-	if [ $NEXT -lt $MIN_B ] || [ $NEXT -lt 1 ]; then
-		notify "Bizon-Server" "Eval failed: OOM at batch $B, min $MIN_B reached"
+	I=$((I + 1))
+	NEXT=${BLIST[$I]}
+	if [ -z "$NEXT" ]; then
+		notify "Bizon-Server" "Eval failed: OOM at batch $B, no smaller batch left"
 		exit $RC
 	fi
 	echo "[raw_bench] OOM with batch $B -> retry with $NEXT"
 	notify "Bizon-Fail-New-Try-$NEXT" "failed with batch $B; next try with $NEXT"
-	B=$NEXT
 	sleep 20   # let the crashed processes free the GPUs
 done
