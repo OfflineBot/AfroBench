@@ -13,6 +13,7 @@
 
 cd "$(dirname "$0")"
 source models.sh
+source .venv/bin/activate
 
 MODEL=$1; MODE=${2:-full}; GPUS=${3:-8}
 model_id "$MODEL" > /dev/null || { echo "usage: $0 <$MODEL_NAMES> [fresh|full] [n_gpus]"; exit 1; }
