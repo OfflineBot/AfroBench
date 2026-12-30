@@ -14,6 +14,7 @@ uv pip install -U huggingface_hub
 uv pip install 'datasets==3.4.1'
 uv pip install 'transformers>=5.0'
 uv pip install peft
+uv pip install bitsandbytes
 
 echo "== setup kernel =="
 uv pip install flash-linear-attention

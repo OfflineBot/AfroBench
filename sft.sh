@@ -74,7 +74,13 @@ else
 fi
 echo ">> GPUs: $GPUS (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-all}) -> $LAUNCH"
 
-$LAUNCH train_sft.py --model "$START" --out "$OUT" $EXTRA "$@"
+# 4B / 9B do not fit on one 11 GB card with plain LoRA -> QLoRA (4-bit base, fp16)
+case "$SFT_KEY" in
+	*4B*|*9B*) QLORA="--qlora"; echo ">> $SFT_KEY: QLoRA (4-bit base)" ;;
+	*) QLORA="" ;;
+esac
+
+$LAUNCH train_sft.py --model "$START" --out "$OUT" $QLORA $EXTRA "$@"
 RC=$?
 
 # raw_bench caches the model answers per model name (results/cache/<name>_rank<r>.db)

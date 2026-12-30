@@ -30,11 +30,12 @@ from collections import Counter, defaultdict
 
 import torch
 
-SCRIPT_VERSION = "replay-v4"
+SCRIPT_VERSION = "replay-v5-qlora"
 
 # multi-GPU: started via torchrun (DDP, one process per GPU). Only rank 0 logs and saves.
 WORLD_SIZE = int(os.environ.get("WORLD_SIZE", 1))
 IS_MAIN = int(os.environ.get("RANK", 0)) == 0
+LOCAL_RANK = int(os.environ.get("LOCAL_RANK", 0))
 
 
 def log(*a, **k):
@@ -73,6 +74,9 @@ def parse_args():
     p.add_argument("--seed", type=int, default=None, help="default: 42 + number of earlier rounds")
     p.add_argument("--full", action="store_true",
                    help="full fine-tune instead of LoRA (fp32 weights + Adam: ~13 GB for 0.8B, needs >=24 GB GPUs)")
+    p.add_argument("--qlora", action="store_true",
+                   help="LoRA on a 4-bit (nf4) base with fp16 compute: 4B/9B fit on one 11 GB card. "
+                        "At the end the adapter is merged into the full-precision base (CPU).")
     p.add_argument("--lora_r", type=int, default=16)
     p.add_argument("--lora_alpha", type=int, default=32)
     p.add_argument("--dry_run", action="store_true")
@@ -292,14 +296,33 @@ def main():
     log(f"[train] GPUs: {WORLD_SIZE}, batch/GPU: {args.batch_size}, grad_accum: {args.grad_accum}, "
         f"effective batch: {args.batch_size * args.grad_accum * WORLD_SIZE}")
 
+    if args.full and args.qlora:
+        raise SystemExit("--full and --qlora exclude each other")
     if args.lr is None:
         args.lr = 1e-5 if args.full else 5e-5
-    log(f"[train] mode: {'full fine-tune' if args.full else f'LoRA r={args.lora_r}'}, lr: {args.lr}")
+    mode = "full fine-tune" if args.full else f"{'QLoRA (4-bit base, fp16)' if args.qlora else 'LoRA'} r={args.lora_r}"
+    log(f"[train] mode: {mode}, lr: {args.lr}")
 
     # full: fp32 weights + bf16 autocast (bf16 weights would swallow small updates)
     # LoRA: base frozen in bf16, adapters in fp32
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model, dtype=torch.float32 if args.full else torch.bfloat16)
+    # QLoRA: linear layers of the base in 4 bit (nf4), rest fp16, adapters fp32, fp16 autocast
+    #        (the 2080 Ti has no native bf16). Each DDP process holds its own copy on its own GPU.
+    if args.qlora:
+        try:
+            import bitsandbytes  # noqa: F401
+        except ImportError:
+            raise SystemExit("bitsandbytes is missing: source .venv/bin/activate && uv pip install bitsandbytes")
+        from transformers import BitsAndBytesConfig
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model, dtype=torch.float16, device_map={"": LOCAL_RANK},
+            quantization_config=BitsAndBytesConfig(
+                load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True))
+        # no peft.prepare_model_for_kbit_training: it casts the (huge, 248k vocab) embedding
+        # to fp32 -> several GB. Frozen fp16 + gradient checkpointing is enough.
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model, dtype=torch.float32 if args.full else torch.bfloat16)
     model.config.use_cache = False
     if not args.no_grad_ckpt:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -312,8 +335,14 @@ def main():
         model = get_peft_model(model, LoraConfig(
             r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.05,
             target_modules="all-linear", task_type="CAUSAL_LM"))
+        if args.qlora:   # GradScaler needs fp32 trainable params
+            for p_ in model.parameters():
+                if p_.requires_grad:
+                    p_.data = p_.data.float()
         if IS_MAIN:
             model.print_trainable_parameters()
+            if torch.cuda.is_available():
+                log(f"[train] GPU memory after loading: {torch.cuda.memory_allocated(LOCAL_RANK) / 2**30:.2f} GiB")
 
     targs = TrainingArguments(
         output_dir=args.out + ".trainer_tmp",
@@ -325,7 +354,8 @@ def main():
         lr_scheduler_type="cosine",
         warmup_steps=args.warmup_steps,
         weight_decay=0.0,
-        bf16=True,
+        bf16=not args.qlora,
+        fp16=args.qlora,
         logging_steps=20,
         save_strategy="no",
         report_to="none",
@@ -349,7 +379,17 @@ def main():
         return
 
     # LoRA: merge adapters into the weights -> normal HF model for lm_eval
-    if not args.full:
+    if args.qlora:
+        # merging into the 4-bit weights would be lossy: save the adapter, reload the base in
+        # full precision on the CPU and merge there
+        from peft import PeftModel
+        adapter_dir = args.out + ".adapter"
+        shutil.rmtree(adapter_dir, ignore_errors=True)
+        model.save_pretrained(adapter_dir)
+        log("[save] merging the adapter into the full-precision base (CPU) ...")
+        base = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16, device_map="cpu")
+        model = PeftModel.from_pretrained(base, adapter_dir).merge_and_unload()
+    elif not args.full:
         model = model.merge_and_unload()
     # save in bf16, first to .tmp (the old folder may still be in use as the source)
     model.config.use_cache = True
@@ -373,6 +413,7 @@ def main():
         os.rename(args.out, prev)
     os.rename(tmp, args.out)
     shutil.rmtree(args.out + ".trainer_tmp", ignore_errors=True)
+    shutil.rmtree(args.out + ".adapter", ignore_errors=True)
     log(f"[done] round {len(history)} saved to: {args.out}")
 
 

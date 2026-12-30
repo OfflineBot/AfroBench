@@ -15,8 +15,9 @@
 #
 # Delayed start: DELAY=4h nohup ./pipeline.sh ...   (sleep before step 1)
 # Queue: start several pipelines, they wait for each other (lock) and run one after another.
-# Eval batch sizes: BATCHES="64 2" (default) - generation with 64, scoring with 2
-#   (scoring with 4 runs out of memory on the 11 GB cards)
+# Eval batch sizes: BATCHES="64 2" (default for 0.8B) - generation with 64, scoring with 2
+#   (scoring with 4 runs out of memory on the 11 GB cards); 4B: "16 2 1", 9B: "8 1"
+# 4B/9B: training with QLoRA on all GPUs, eval with GPUS/2 (4B) or GPUS/4 (9B) processes
 
 cd "$(dirname "$0")"
 source models.sh
@@ -34,7 +35,16 @@ if [ -n "$GROUP" ]; then
 else
 	echo "[pipeline] no group/name given -> results are NOT submitted to the website"
 fi
-export BATCHES=${BATCHES:-"64 2"}
+# eval: small models = one process per GPU; 4B = one process per 2 GPUs, 9B = per 4 GPUs
+# (model split over the GPUs of a process via parallelize, see raw_bench.sh)
+case "$MODEL" in
+	*4B*) EVAL_PROCS=$((GPUS / 2)); DEF_BATCHES="16 2 1" ;;
+	*9B*) EVAL_PROCS=$((GPUS / 4)); DEF_BATCHES="8 1" ;;
+	*)    EVAL_PROCS=$GPUS;         DEF_BATCHES="64 2" ;;
+esac
+[ "$EVAL_PROCS" -ge 1 ] || EVAL_PROCS=1
+export BATCHES=${BATCHES:-$DEF_BATCHES}
+echo "[pipeline] train on $GPUS GPUs, eval with $EVAL_PROCS processes, eval batches: $BATCHES"
 
 notify() {
 	curl -sG "https://offlinebot.app/api/notify-me" \
@@ -61,7 +71,7 @@ done
 echo "[pipeline] $(date '+%F %T') start: $MODEL $MODE on $GPUS GPUs"
 ./sft.sh "$MODEL" "$MODE" "$GPUS" || { notify "$MODEL: training failed - stopped"; exit 1; }
 
-./raw_bench.sh "${MODEL}_sft" raw_offline "$GPUS" || { notify "$MODEL: eval failed - stopped"; exit 1; }
+./raw_bench.sh "${MODEL}_sft" raw_offline "$EVAL_PROCS" || { notify "$MODEL: eval failed - stopped"; exit 1; }
 
 DIR=$(sft_dir "$MODEL"); NAME=$(basename "$DIR")
 ROUND=$(grep -o '"rounds": [0-9]*' "$DIR/sft_info.json" | grep -o '[0-9]*$')

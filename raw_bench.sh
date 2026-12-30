@@ -54,7 +54,9 @@ if [ "$3" != "" ]; then
 	# parallelize = split ONE model over several GPUs: only needed for models that
 	# do not fit on one card. For small models it only wastes ~1 GB per card
 	# (every process opens a CUDA context on every GPU).
-	case "$1" in
+	# sft_smoke: look at which base model it was trained from
+	SIZE_HINT="$1 $ACTIVE $(grep -o '"base_model": "[^"]*"' "$ACTIVE/sft_info.json" 2>/dev/null)"
+	case "$SIZE_HINT" in
 		*4B*|*9B*) PARALLEL=",parallelize=True" ;;
 		*) PARALLEL="" ;;
 	esac
