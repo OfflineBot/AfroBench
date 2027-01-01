@@ -15,8 +15,8 @@
 #
 # Delayed start: DELAY=4h nohup ./pipeline.sh ...   (sleep before step 1)
 # Queue: start several pipelines, they wait for each other (lock) and run one after another.
-# Eval batch sizes: BATCHES="64 2" (default for 0.8B) - generation with 64, scoring with 2
-#   (scoring with 4 runs out of memory on the 11 GB cards); 4B: "16 2 1", 9B: "8 1"
+# Eval batch sizes (on OOM the next one is tried, cached results are kept):
+#   0.8B: "64 2 1" (generation with 64, scoring with 2), 4B: "64 32 16 8 4 2 1", 9B: "32 16 8 4 2 1"
 # 4B/9B: training with QLoRA on all GPUs, eval with GPUS/2 (4B) or GPUS/4 (9B) processes
 
 cd "$(dirname "$0")"
@@ -38,9 +38,9 @@ fi
 # eval: small models = one process per GPU; 4B = one process per 2 GPUs, 9B = per 4 GPUs
 # (model split over the GPUs of a process via parallelize, see raw_bench.sh)
 case "$MODEL" in
-	*4B*) EVAL_PROCS=$((GPUS / 2)); DEF_BATCHES="16 2 1" ;;
-	*9B*) EVAL_PROCS=$((GPUS / 4)); DEF_BATCHES="8 1" ;;
-	*)    EVAL_PROCS=$GPUS;         DEF_BATCHES="64 2" ;;
+	*4B*) EVAL_PROCS=$((GPUS / 2)); DEF_BATCHES="64 32 16 8 4 2 1" ;;
+	*9B*) EVAL_PROCS=$((GPUS / 4)); DEF_BATCHES="32 16 8 4 2 1" ;;
+	*)    EVAL_PROCS=$GPUS;         DEF_BATCHES="64 2 1" ;;
 esac
 [ "$EVAL_PROCS" -ge 1 ] || EVAL_PROCS=1
 export BATCHES=${BATCHES:-$DEF_BATCHES}

@@ -19,9 +19,9 @@ model_id "$MODEL" > /dev/null || { echo "$USAGE"; exit 1; }
 [[ "$GPUS" =~ ^[0-9]+$ ]] || { echo "n_gpus must be a number"; echo "$USAGE"; exit 1; }
 
 case "$MODEL" in   # same as pipeline.sh
-	*4B*) EVAL_PROCS=$((GPUS / 2)); DEF_BATCHES="16 2 1" ;;
-	*9B*) EVAL_PROCS=$((GPUS / 4)); DEF_BATCHES="8 1" ;;
-	*)    EVAL_PROCS=$GPUS;         DEF_BATCHES="64 2" ;;
+	*4B*) EVAL_PROCS=$((GPUS / 2)); DEF_BATCHES="64 32 16 8 4 2 1" ;;
+	*9B*) EVAL_PROCS=$((GPUS / 4)); DEF_BATCHES="32 16 8 4 2 1" ;;
+	*)    EVAL_PROCS=$GPUS;         DEF_BATCHES="64 2 1" ;;
 esac
 [ "$EVAL_PROCS" -ge 1 ] || EVAL_PROCS=1
 export BATCHES=${BATCHES:-$DEF_BATCHES}
