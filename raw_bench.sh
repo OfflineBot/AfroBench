@@ -34,10 +34,10 @@ fi
 
 case "$2" in
 	smoke_offline)
-		LIMIT="--limit 2"; OUT="results/smoke_lite/$(basename $ACTIVE)";
+		LIMIT="--limit 8"; OUT="results/smoke_lite/$(basename $ACTIVE)";
 		export HF_HUB_OFFLINE=1; export HF_DATASETS_OFFLINE=1; ;;
 	smoke) 
-		LIMIT="--limit 2"; OUT="results/smoke_lite/$(basename $ACTIVE)"; ;;
+		LIMIT="--limit 8"; OUT="results/smoke_lite/$(basename $ACTIVE)"; ;;
 	raw_offline) 
 		LIMIT=""; 
 		OUT="results/lite/$(basename $ACTIVE)"
